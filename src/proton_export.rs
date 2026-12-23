@@ -356,6 +356,12 @@ struct ProtonVaultInput {
     items: Vec<ProtonItem>,
     #[serde(rename = "display", default)]
     _display: Option<ProtonVaultDisplay>,
+    #[serde(
+        rename = "folders",
+        default,
+        deserialize_with = "deserialize_nested_vec"
+    )]
+    _folders: Vec<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -429,6 +435,8 @@ struct ProtonItemInput {
     files: Vec<String>,
     #[serde(rename = "shareCount", default)]
     _share_count: Option<u64>,
+    #[serde(rename = "folderId", default)]
+    _folder_id: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for ProtonItem {
@@ -1655,7 +1663,7 @@ fn validate_export(
             if item.item_id.is_empty()
                 || !item_ids.insert(item.item_id.as_str())
                 || !matches!(item.state, 1 | 2)
-                || item.content_format_version > 7
+                || item.content_format_version > 8
             {
                 return Err(AppError::InvalidExport);
             }

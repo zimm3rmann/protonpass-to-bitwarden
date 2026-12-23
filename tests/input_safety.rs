@@ -482,10 +482,26 @@ fn rejects_duplicate_vault_keys_and_unknown_known_record_fields() {
 #[test]
 fn accepts_current_display_and_share_count_fields() {
     let input = write_raw(
-        br#"{"version":"5.0.999.999","vaults":{"v":{"display":{"icon":0,"color":0},"items":[{"itemId":"i","state":1,"contentFormatVersion":6,"shareCount":2,"data":{"type":"note","content":{}}}]}}}"#,
+        br#"{"version":"5.0.999.999","vaults":{"v":{"display":{"icon":0,"color":0},"folders":[],"items":[{"itemId":"i","state":1,"folderId":null,"contentFormatVersion":6,"shareCount":2,"data":{"type":"note","content":{}}},{"itemId":"j","state":1,"folderId":"folder-1","contentFormatVersion":8,"data":{"type":"note","content":{}}}]}}}"#,
     );
     let loaded = load_export(input.path(), InputLimits::default()).unwrap();
-    assert_eq!(loaded.export.vaults["v"].items.len(), 1);
+    assert_eq!(loaded.export.vaults["v"].items.len(), 2);
+
+    let invalid_folders = write_raw(
+        br#"{"version":"5.0.999.999","vaults":{"v":{"folders":"not-an-array","items":[]}}}"#,
+    );
+    assert!(matches!(
+        load_export(invalid_folders.path(), InputLimits::default()),
+        Err(AppError::InvalidJson { .. })
+    ));
+
+    let invalid_folder_id = write_raw(
+        br#"{"version":"5.0.999.999","vaults":{"v":{"items":[{"itemId":"i","state":1,"folderId":123,"data":{"type":"note","content":{}}}]}}}"#,
+    );
+    assert!(matches!(
+        load_export(invalid_folder_id.path(), InputLimits::default()),
+        Err(AppError::InvalidJson { .. })
+    ));
 
     let invalid_display = write_raw(
         br#"{"version":"5.0.999.999","vaults":{"v":{"display":{"color":"red"},"items":[]}}}"#,
@@ -510,12 +526,12 @@ fn enforces_versions_folder_nested_and_projected_output_limits() {
     assert!(load_export(current_version.path(), InputLimits::default()).is_ok());
 
     let current_content_version = write_raw(
-        br#"{"version":"5.0.999.999","vaults":{"v":{"items":[{"itemId":"i","state":1,"contentFormatVersion":7,"data":{"type":"note","content":{}}}]}}}"#,
+        br#"{"version":"5.0.999.999","vaults":{"v":{"items":[{"itemId":"i","state":1,"contentFormatVersion":8,"data":{"type":"note","content":{}}}]}}}"#,
     );
     assert!(load_export(current_content_version.path(), InputLimits::default()).is_ok());
 
     let bad_content_version = write_raw(
-        br#"{"version":"5.0.999.999","vaults":{"v":{"items":[{"itemId":"i","state":1,"contentFormatVersion":8,"data":{"type":"note","content":{}}}]}}}"#,
+        br#"{"version":"5.0.999.999","vaults":{"v":{"items":[{"itemId":"i","state":1,"contentFormatVersion":9,"data":{"type":"note","content":{}}}]}}}"#,
     );
     assert!(matches!(
         load_export(bad_content_version.path(), InputLimits::default()),
