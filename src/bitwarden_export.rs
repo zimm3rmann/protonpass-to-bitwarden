@@ -1,11 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use num_bigint_dig::BigUint;
+use p256::pkcs8::{
+    ObjectIdentifier, PrivateKeyInfo,
+    der::{
+        Decode, Reader, SliceReader,
+        asn1::{OctetStringRef, UintRef},
+    },
+};
 use serde::Serialize;
 use ssh_key::{
     Fingerprint, HashAlg, LineEnding, Mpint, PrivateKey, PublicKey,
-    private::{KeypairData, RsaKeypair},
-    public::{Ed25519PublicKey, KeyData},
+    private::{Ed25519Keypair, Ed25519PrivateKey, KeypairData, RsaKeypair, RsaPrivateKey},
+    public::{Ed25519PublicKey, KeyData, RsaPublicKey},
 };
 use time::{OffsetDateTime, format_description::well_known::Iso8601};
 use uuid::Uuid;
@@ -1055,12 +1063,10 @@ fn convert_ssh_key(content: &SshKeyContent) -> Result<ConvertedSshKey, ReasonCod
     {
         return Err(ReasonCode::SshKeyMalformed);
     }
-    let private = private
-        .parse::<PrivateKey>()
-        .map_err(|_| ReasonCode::SshKeyMalformed)?;
     let supplied_public = public
         .parse::<PublicKey>()
         .map_err(|_| ReasonCode::SshKeyMalformed)?;
+    let private = parse_ssh_private_key(&private, supplied_public.comment())?;
     let supplied_fingerprint = fingerprint
         .as_deref()
         .map(str::parse::<Fingerprint>)
@@ -1097,6 +1103,99 @@ fn convert_ssh_key(content: &SshKeyContent) -> Result<ConvertedSshKey, ReasonCod
         },
         encrypted,
     })
+}
+
+fn parse_ssh_private_key(pem: &str, comment: &str) -> Result<PrivateKey, ReasonCode> {
+    if let Ok(key) = pem.parse::<PrivateKey>() {
+        return Ok(key);
+    }
+    let trimmed = pem.trim();
+    if let Some(der) = decode_pem_block(trimmed, "PRIVATE KEY") {
+        let info =
+            PrivateKeyInfo::try_from(der.as_slice()).map_err(|_| ReasonCode::SshKeyMalformed)?;
+        return match info.algorithm.oid {
+            oid if oid == ObjectIdentifier::new_unwrap("1.3.101.112") => {
+                let seed_ref = OctetStringRef::from_der(info.private_key)
+                    .map_err(|_| ReasonCode::SshKeyMalformed)?;
+                let mut seed = Zeroizing::new([0_u8; 32]);
+                if seed_ref.as_bytes().len() != 32 {
+                    return Err(ReasonCode::SshKeyMalformed);
+                }
+                seed.copy_from_slice(seed_ref.as_bytes());
+                let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+                let public = Ed25519PublicKey(signing_key.verifying_key().to_bytes());
+                let private = Ed25519PrivateKey::from_bytes(&seed);
+                let keypair = Ed25519Keypair { public, private };
+                PrivateKey::new(KeypairData::Ed25519(keypair), comment)
+                    .map_err(|_| ReasonCode::SshKeyMalformed)
+            }
+            oid if oid == ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1") => {
+                parse_pkcs1_rsa_keypair(info.private_key, comment)
+            }
+            _ => Err(ReasonCode::SshKeyMalformed),
+        };
+    }
+    if let Some(der) = decode_pem_block(trimmed, "RSA PRIVATE KEY") {
+        return parse_pkcs1_rsa_keypair(&der, comment);
+    }
+    Err(ReasonCode::SshKeyMalformed)
+}
+
+fn decode_pem_block(pem: &str, label: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let rest = pem.strip_prefix(&begin)?;
+    let body = rest.strip_suffix(&end)?;
+    let mut b64 = Zeroizing::new(String::with_capacity(body.len()));
+    for ch in body.chars() {
+        if !ch.is_ascii_whitespace() {
+            b64.push(ch);
+        }
+    }
+    STANDARD.decode(b64.as_bytes()).ok().map(Zeroizing::new)
+}
+
+fn parse_pkcs1_rsa_keypair(der: &[u8], comment: &str) -> Result<PrivateKey, ReasonCode> {
+    let mut reader = SliceReader::new(der).map_err(|_| ReasonCode::SshKeyMalformed)?;
+    let (n, e, d, p, q, iqmp) = reader
+        .sequence(|seq| {
+            let _version = seq.decode::<UintRef<'_>>()?;
+            let n = seq.decode::<UintRef<'_>>()?;
+            let e = seq.decode::<UintRef<'_>>()?;
+            let d = seq.decode::<UintRef<'_>>()?;
+            let p = seq.decode::<UintRef<'_>>()?;
+            let q = seq.decode::<UintRef<'_>>()?;
+            let _dp = seq.decode::<UintRef<'_>>()?;
+            let _dq = seq.decode::<UintRef<'_>>()?;
+            let iqmp = seq.decode::<UintRef<'_>>()?;
+            Ok((
+                n.as_bytes(),
+                e.as_bytes(),
+                d.as_bytes(),
+                p.as_bytes(),
+                q.as_bytes(),
+                iqmp.as_bytes(),
+            ))
+        })
+        .map_err(|_| ReasonCode::SshKeyMalformed)?;
+    reader.finish(()).map_err(|_| ReasonCode::SshKeyMalformed)?;
+
+    let to_mpint = |bytes: &[u8]| -> Result<Mpint, ReasonCode> {
+        Mpint::from_positive_bytes(bytes).map_err(|_| ReasonCode::SshKeyMalformed)
+    };
+    let keypair = RsaKeypair {
+        public: RsaPublicKey {
+            n: to_mpint(n)?,
+            e: to_mpint(e)?,
+        },
+        private: RsaPrivateKey {
+            d: to_mpint(d)?,
+            iqmp: to_mpint(iqmp)?,
+            p: to_mpint(p)?,
+            q: to_mpint(q)?,
+        },
+    };
+    PrivateKey::new(KeypairData::Rsa(keypair), comment).map_err(|_| ReasonCode::SshKeyMalformed)
 }
 
 fn derive_ssh_public_key(private: &PrivateKey) -> Result<PublicKey, ReasonCode> {
@@ -1884,5 +1983,56 @@ mod tests {
             result.report.outcomes[0].reason,
             ReasonCode::SshKeyIncomplete
         );
+    }
+
+    #[test]
+    fn converts_pkcs8_ed25519_ssh_key_to_openssh() {
+        let seed = [7_u8; 32];
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        let pub_bytes = signing_key.verifying_key().to_bytes();
+        let pub_key = PublicKey::new(KeyData::from(Ed25519PublicKey(pub_bytes)), "test@proton");
+        let expected_fp = pub_key.fingerprint(HashAlg::Sha256).to_string();
+
+        // RFC 8410 Ed25519 PKCS#8 DER prefix (48 bytes total): 16-byte header + 32-byte seed.
+        let mut pkcs8_der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        pkcs8_der.extend_from_slice(&seed);
+        let b64 = STANDARD.encode(&pkcs8_der);
+        let pkcs8_pem = format!("-----BEGIN PRIVATE KEY-----\n{b64}\n-----END PRIVATE KEY-----\n");
+
+        let export = ProtonExport {
+            version: "test".into(),
+            user_id: None,
+            encrypted: None,
+            vaults: BTreeMap::from([(
+                "v".into(),
+                ProtonVault {
+                    name: "Folder".into(),
+                    description: String::new(),
+                    items: vec![item(
+                        ProtonItemKind::SshKey(SshKeyContent {
+                            private_key: pkcs8_pem,
+                            public_key: pub_key.to_openssh().expect("openssh public key"),
+                            fingerprint: String::new(),
+                            sections: Vec::new(),
+                        }),
+                        "ssh-ed25519-pkcs8",
+                    )],
+                },
+            )]),
+        };
+        let result = convert_export(&export, true);
+        assert_eq!(result.export.items.len(), 1);
+        let ssh = result.export.items[0]
+            .ssh_key
+            .as_ref()
+            .expect("ssh key output");
+        assert!(
+            ssh.private_key
+                .starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")
+        );
+        assert_eq!(ssh.key_fingerprint, expected_fp);
     }
 }
